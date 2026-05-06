@@ -10,9 +10,9 @@ JOB_NAME = "TOP_ACHAT_PRICE_FETCHER"
 extract_price_regex = re.compile(r"(\d+€\d+)")
 
 
-def fetch_price(url: str, client: httpx.Client) -> float:
+async def fetch_price(url: str, client: httpx.AsyncClient) -> float:
     try:
-        response = client.get(url)
+        response = await client.get(url)
         response.raise_for_status()
     except httpx.HTTPError as e:
         raise JobFailure(JOB_NAME, "Could not load price page") from e

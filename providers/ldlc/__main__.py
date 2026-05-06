@@ -1,13 +1,12 @@
+import asyncio
 import logging
 import pprint
-import time
 
 import click
 import httpx
-import redis
+import redis.asyncio as aioredis
 from bson.objectid import ObjectId
-from pymongo import MongoClient
-from pymongo.collection import Collection
+from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorCollection
 
 from . import fetch_price, fetch_product_page
 from .exceptions import JobFailure
@@ -19,13 +18,13 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("ldlc")
 
 
-def save_to_object(
+async def save_to_object(
     _id: str,
     fieldname: str,
     field_value: str,
-    collection: Collection,
+    collection: AsyncIOMotorCollection,
 ) -> None:
-    collection.update_one(
+    await collection.update_one(
         {"_id": ObjectId(_id)},
         {
             "$set": {
@@ -62,41 +61,49 @@ def page(
     redis_url: str | None = None,
     mongo_url: str | None = None,
 ) -> None:
-    redis_client = redis.Redis(redis_url or REDIS_URI)
-    mongo_client = MongoClient(mongo_url or MONGO_URI)
-    http_client = httpx.Client(follow_redirects=True)
+    asyncio.run(_page(channel, collection_name, mongo_db_name, redis_url, mongo_url))
+
+
+async def _page(
+    channel: str,
+    collection_name: str,
+    mongo_db_name: str,
+    redis_url: str | None = None,
+    mongo_url: str | None = None,
+) -> None:
+    redis_client = aioredis.Redis(host=redis_url or REDIS_URI)
+    mongo_client = AsyncIOMotorClient(mongo_url or MONGO_URI)
     pubsub_client = redis_client.pubsub()
 
     db = mongo_client[mongo_db_name]
     collection = db[collection_name]
 
-    pubsub_client.subscribe(channel)
-
-    # Pull out the subscription confirmation
-    while pubsub_client.get_message() is None:
-        time.sleep(0.01)
+    await pubsub_client.subscribe(channel)
 
     logger.info(f"Successfully subscribed to {channel}, waiting for message")
 
-    while True:
-        message = pubsub_client.get_message()
+    async with httpx.AsyncClient(follow_redirects=True) as http_client:
+        async for message in pubsub_client.listen():
+            if message["type"] != "message":
+                continue
 
-        if message and (data := message.get("data")):
+            data = message.get("data")
+            if not data:
+                continue
+
             _id, name = data.decode("utf-8").split(";")
 
             logger.info(f"Received message with {_id=}, processing ...")
 
             try:
-                product_page = fetch_product_page(name, http_client)
+                product_page = await fetch_product_page(name, http_client)
             except JobFailure as e:
                 logger.exception("Could not process the message", exc_info=e)
                 continue
 
-            save_to_object(_id, "ldlc", product_page, collection)
+            await save_to_object(_id, "ldlc", product_page, collection)
 
             logger.info("Saved page to object")
-
-        time.sleep(0.01)
 
 
 @click.command()
@@ -118,13 +125,21 @@ def price(
     mongo_db_name: str,
     mongo_url: str | None = None,
 ) -> None:
-    mongo_client = MongoClient(mongo_url or MONGO_URI)
-    http_client = httpx.Client()
+    asyncio.run(_price(object_id, collection_name, mongo_db_name, mongo_url))
+
+
+async def _price(
+    object_id: str,
+    collection_name: str,
+    mongo_db_name: str,
+    mongo_url: str | None = None,
+) -> None:
+    mongo_client = AsyncIOMotorClient(mongo_url or MONGO_URI)
 
     db = mongo_client[mongo_db_name]
     collection = db[collection_name]
 
-    obj = collection.find_one(
+    obj = await collection.find_one(
         {"_id": ObjectId(object_id)},
     )
 
@@ -137,18 +152,19 @@ def price(
 
     logger.info("Fetching price")
 
-    try:
-        price = fetch_price(url, http_client)
-    except JobFailure as e:
-        logger.exception(
-            f"Couldn't fetch the price for {object_id=}", exc_info=e)
-        return
+    async with httpx.AsyncClient() as http_client:
+        try:
+            fetched_price = await fetch_price(url, http_client)
+        except JobFailure as e:
+            logger.exception(
+                f"Couldn't fetch the price for {object_id=}", exc_info=e)
+            return
 
     logger.info("Saving price")
 
-    save_to_object(object_id, "ldlc_price", price, collection)
+    await save_to_object(object_id, "ldlc_price", fetched_price, collection)
 
-    logger.info(f"Price ({price} €) saved")
+    logger.info(f"Price ({fetched_price} €) saved")
 
 
 @click.command()
@@ -166,11 +182,19 @@ def first(
     mongo_db_name: str,
     mongo_url: str | None = None,
 ):
-    mongo_client = MongoClient(mongo_url or MONGO_URI)
+    asyncio.run(_first(collection_name, mongo_db_name, mongo_url))
+
+
+async def _first(
+    collection_name: str,
+    mongo_db_name: str,
+    mongo_url: str | None = None,
+):
+    mongo_client = AsyncIOMotorClient(mongo_url or MONGO_URI)
     db = mongo_client[mongo_db_name]
     collection = db[collection_name]
 
-    obj = collection.find().next()
+    obj = await collection.find_one()
 
     pprint.pprint(obj)
 
