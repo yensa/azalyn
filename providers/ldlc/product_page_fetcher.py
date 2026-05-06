@@ -19,12 +19,12 @@ def prepare_search_terms(product_name: str) -> str:
     return product_name
 
 
-def fetch_product_page(product_name: str, client: httpx.Client) -> str:
+async def fetch_product_page(product_name: str, client: httpx.AsyncClient) -> str:
     url = urljoin(base_url, search_url).format(
         terms=prepare_search_terms(product_name))
 
     try:
-        response = client.get(url)
+        response = await client.get(url)
         response.raise_for_status()
     except httpx.HTTPError as e:
         raise JobFailure(JOB_NAME, "Could not load price page") from e
